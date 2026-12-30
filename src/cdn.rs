@@ -560,7 +560,7 @@ impl CdnPool {
         let active: Vec<usize> = (0..max_servers).collect();
         let standby: Vec<usize> = (max_servers..endpoints.len()).collect();
         let hedge_budget = (per_server_base * max_servers / 4).max(2);
-        let buf_pool_cap = (max_servers * max_limit).clamp(32, 128);
+        let buf_pool_cap = (max_servers * max_limit).clamp(32, 256);
 
         let pool = Arc::new(CdnPool {
             steam,

@@ -151,7 +151,7 @@ async fn run(raw: Vec<String>) -> u8 {
     let use_lancache = args.has("-use-lancache");
     let max_downloads: Option<usize> = arg!(args.get("-max-downloads"));
     let login_id: Option<u32> = arg!(args.get("-loginid"));
-    let max_servers: usize = arg!(args.get("-max-servers")).unwrap_or(8);
+    let max_servers: usize = arg!(args.get("-max-servers")).unwrap_or(16);
     let per_server_arg: Option<usize> = arg!(args.get("-max-per-server"));
     let per_server: usize = per_server_arg.unwrap_or(6);
     let per_server_explicit = per_server_arg.is_some();

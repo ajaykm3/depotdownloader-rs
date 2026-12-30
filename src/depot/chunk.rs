@@ -146,7 +146,8 @@ const VZIP_HEADER_LEN: usize = 7; // "VZ" + 'a' + crc/timestamp
 const VZIP_FOOTER_LEN: usize = 10; // crc32 + size + "zv"
 const LZMA_PROPS_LEN: usize = 5;
 
-fn vzip_decompress_into(buf: &[u8], expected: usize, out: &mut Vec<u8>) -> Result<()> {
+/// Validate a VZip ("VZa") frame and return `(props, compressed_offset, compressed_len)`.
+pub fn parse_vzip_frame(buf: &[u8], expected: usize) -> Result<([u8; 5], usize, usize)> {
     if buf.len() < VZIP_HEADER_LEN + LZMA_PROPS_LEN + VZIP_FOOTER_LEN {
         return Err(Error::Corrupt("VZip data too short".into()));
     }
@@ -161,9 +162,64 @@ fn vzip_decompress_into(buf: &[u8], expected: usize, out: &mut Vec<u8>) -> Resul
             "VZip size {size} != expected {expected}"
         )));
     }
-    let props = &buf[VZIP_HEADER_LEN..VZIP_HEADER_LEN + LZMA_PROPS_LEN];
-    let compressed = &buf[VZIP_HEADER_LEN + LZMA_PROPS_LEN..n - VZIP_FOOTER_LEN];
-    lzma_alone_decompress_into(props, compressed, size, out)
+    let mut props = [0u8; 5];
+    props.copy_from_slice(&buf[VZIP_HEADER_LEN..VZIP_HEADER_LEN + LZMA_PROPS_LEN]);
+    let comp_start = VZIP_HEADER_LEN + LZMA_PROPS_LEN;
+    let comp_len = n - VZIP_FOOTER_LEN - comp_start;
+    Ok((props, comp_start, comp_len))
+}
+
+fn vzip_decompress_into(buf: &[u8], expected: usize, out: &mut Vec<u8>) -> Result<()> {
+    let (props, comp_start, comp_len) = parse_vzip_frame(buf, expected)?;
+    lzma_alone_decompress_into(&props, &buf[comp_start..comp_start + comp_len], expected, out)
+}
+
+/// Decompress an already-decrypted chunk frame (`plain`) into `out` and verify length & Adler-32.
+/// Returns `(decompress_ns, checksum_ns)`.
+pub fn decompress_plaintext_into(
+    plain: &[u8],
+    uncompressed_len: u32,
+    checksum: u32,
+    out: &mut Vec<u8>,
+) -> Result<(u64, u64)> {
+    out.clear();
+    if plain.len() < 16 {
+        return Err(Error::Corrupt(format!(
+            "not enough data in decrypted chunk ({} bytes)",
+            plain.len()
+        )));
+    }
+    let t1 = Instant::now();
+    let expected = uncompressed_len as usize;
+    if plain.starts_with(b"VSZa") {
+        vzstd_decompress_into(plain, expected, out)?;
+    } else if plain.starts_with(b"VZa") {
+        vzip_decompress_into(plain, expected, out)?;
+    } else if plain.starts_with(b"PK\x03\x04") {
+        pkzip_decompress_into(plain, expected, out)?;
+    } else {
+        return Err(Error::Corrupt(format!(
+            "unexpected chunk compression (first bytes {})",
+            hex::encode(&plain[..4])
+        )));
+    }
+    let t2 = Instant::now();
+
+    if out.len() != expected {
+        return Err(Error::Corrupt(format!(
+            "chunk decompressed to {} bytes, expected {}",
+            out.len(),
+            expected
+        )));
+    }
+    let crc = adler_hash(out);
+    let t3 = Instant::now();
+    if crc != checksum {
+        return Err(Error::Corrupt(format!(
+            "chunk checksum mismatch ({crc:08x} != {checksum:08x}); corrupt download or wrong depot key"
+        )));
+    }
+    Ok(((t2 - t1).as_nanos() as u64, (t3 - t2).as_nanos() as u64))
 }
 
 const MAX_RETAINED_LZMA_DICT: u32 = 16 * 1024 * 1024;
@@ -295,7 +351,7 @@ impl Drop for ReusableLzmaDecoder {
 
 /// Decode raw LZMA1 data with known properties and size by presenting it to liblzma
 /// as a `.lzma` ("alone") stream: 5 property bytes, 8 byte size, then the data.
-fn lzma_alone_decompress_into(
+pub(crate) fn lzma_alone_decompress_into(
     props: &[u8],
     compressed: &[u8],
     size: usize,

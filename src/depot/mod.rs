@@ -3,3 +3,4 @@
 pub mod chunk;
 pub mod crypto;
 pub mod manifest;
+pub mod gpu_lzma;

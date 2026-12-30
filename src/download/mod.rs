@@ -1299,6 +1299,8 @@ impl<'a> ContentDownloader<'a> {
         }
         let install = appmanifest::LibraryInstall::find(self.cfg.install_dir.as_deref()?, app_id)?;
         let path = install.manifest_path.display();
+        let proton_windows_on_linux = steam_os() == "linux"
+            && os.is_some_and(|o| o.eq_ignore_ascii_case("windows"));
         let custom = !requested.is_empty()
             || self.cfg.file_filter.is_some()
             || self.cfg.all_platforms
@@ -1306,7 +1308,7 @@ impl<'a> ContentDownloader<'a> {
             || self.cfg.all_languages
             || self.cfg.languages_only
             || low_violence
-            || os.is_some_and(|o| !o.eq_ignore_ascii_case(steam_os()))
+            || (!proton_windows_on_linux && os.is_some_and(|o| !o.eq_ignore_ascii_case(steam_os())))
             || arch.is_some_and(|a| a != steam_arch());
         if custom {
             println!("Not writing {path}: Steam would install a different set of files.");

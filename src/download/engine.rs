@@ -19,7 +19,13 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, Semaphore};
 
 use crate::cdn::{BufPool, CdnPool, DepotRef, PooledBuf};
-use crate::depot::chunk::process_chunk_with_cipher_into;
+use crate::depot::chunk::{
+    adler_hash, decompress_plaintext_into, lzma_alone_decompress_into, parse_vzip_frame,
+};
+use crate::depot::gpu_lzma::{
+    self, GpuInput, GPU_BATCHES, GPU_CHUNKS, GPU_FALLBACKS, GPU_WALL_NS,
+};
+use tokio::sync::OwnedSemaphorePermit;
 use crate::depot::crypto::{DepotCipher, DepotKey};
 use crate::depot::manifest::{ChunkData, ChunkId};
 use crate::download::fs_opt::{self, VolumeInfo, write_all_at};
@@ -30,7 +36,7 @@ use crate::ui::format_bytes;
 const NUM_WRITER_SHARDS: usize = 4;
 const WRITE_QUEUE_PER_SHARD: usize = 8;
 const MAX_OPEN_HANDLES_PER_SHARD: usize = 64;
-const MAX_SHARD_REORDER_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SHARD_REORDER_BYTES: usize = 64 * 1024 * 1024;
 const COALESCE_THRESHOLD_BYTES: usize = 256 * 1024;
 const MAX_COALESCE_BYTES: usize = 1024 * 1024;
 const MAX_RETRIES: u8 = 4;
@@ -564,10 +570,15 @@ pub(crate) async fn run_with_pool(
     };
 
     let unique = jobs.len();
+    let gpu_enabled = gpu_lzma::probe_gpu();
     let cpu_threads = cfg.cpu_threads.max(1);
-    let unpack_cap = (cpu_threads * 2).clamp(16, 48);
+    let unpack_cap = if gpu_enabled {
+        1152
+    } else {
+        (cpu_threads * 8).clamp(32, 128)
+    };
     let write_queue_total = NUM_WRITER_SHARDS * WRITE_QUEUE_PER_SHARD;
-    let out_pool_cap = (unpack_cap + write_queue_total).clamp(32, 128);
+    let out_pool_cap = ((cpu_threads * 8).clamp(32, 128) + write_queue_total).clamp(64, 256);
     let out_pool = BufPool::new(out_pool_cap, 4 * 1024 * 1024, 1024 * 1024);
 
     let ctx = Arc::new(Ctx {
@@ -597,10 +608,11 @@ pub(crate) async fn run_with_pool(
 
     let concurrency = cfg.max_downloads.max(1);
     println!(
-        "Downloading {} in {unique} unique chunks over {} CDN endpoints ({} concurrent requests)",
+        "Downloading {} in {unique} unique chunks over {} CDN endpoints ({} concurrent requests{})",
         format_bytes(total),
         pool.active_endpoints().len(),
         concurrency.min(pool.capacity().max(1)),
+        if gpu_enabled { ", CUDA GPU LZMA1" } else { "" },
     );
 
     let mut txs: Vec<SyncSender<WriteItem>> = Vec::with_capacity(NUM_WRITER_SHARDS);
@@ -617,6 +629,24 @@ pub(crate) async fn run_with_pool(
     }
     let writer_txs = Arc::new(txs);
 
+    type GpuMsg = GpuInput<GpuMeta, PooledBuf>;
+    let (gpu_tx, gpu_handle) = if gpu_enabled {
+        let (gtx, grx) = sync_channel::<GpuMsg>(768);
+        let g_ctx = ctx.clone();
+        let g_wtxs = writer_txs.clone();
+        let handle = std::thread::Builder::new()
+            .name("gpu-lzma".into())
+            .spawn(move || {
+                gpu_lzma::run_gpu_loop(grx, move |meta, props, src, dst, status| {
+                    finish_gpu_chunk(&g_ctx, meta, props, src, dst, status, &g_wtxs);
+                });
+            })
+            .map_err(|e| Error::other(format!("failed to start GPU worker thread: {e}")))?;
+        (Some(gtx), Some(handle))
+    } else {
+        (None, None)
+    };
+
     let reporter = spawn_reporter(ctx.clone(), cfg.progress, total);
     let cancel_watcher = spawn_cancel_watcher(ctx.clone());
     let started = Instant::now();
@@ -625,8 +655,9 @@ pub(crate) async fn run_with_pool(
     for _ in 0..concurrency {
         let ctx = ctx.clone();
         let writer_txs = writer_txs.clone();
+        let gpu_tx = gpu_tx.clone();
         workers.push(tokio::spawn(async move {
-            download_worker(ctx, writer_txs, concurrency).await;
+            download_worker(ctx, writer_txs, gpu_tx, concurrency).await;
         }));
     }
 
@@ -634,7 +665,11 @@ pub(crate) async fn run_with_pool(
         let _ = w.await;
     }
 
-    // Drain any still-running Stage 2 CPU tasks before closing Stage 3 channels.
+    // Drain any still-running Stage 2 CPU/GPU tasks before closing Stage 3 channels.
+    drop(gpu_tx);
+    if let Some(h) = gpu_handle {
+        let _ = tokio::task::spawn_blocking(move || h.join()).await;
+    }
     let _all_permits = ctx.unpack_sem.acquire_many(unpack_cap as u32).await;
     drop(writer_txs);
 
@@ -690,6 +725,15 @@ pub(crate) async fn run_with_pool(
         out_hits,
         out_hits + out_allocs,
     );
+    if gpu_enabled {
+        tracing::debug!(
+            "gpu lzma1: chunks={} batches={} wall={:.2}s fallbacks={}",
+            GPU_CHUNKS.load(Ordering::Relaxed),
+            GPU_BATCHES.load(Ordering::Relaxed),
+            GPU_WALL_NS.load(Ordering::Relaxed) as f64 / 1e9,
+            GPU_FALLBACKS.load(Ordering::Relaxed),
+        );
+    }
     print_endpoint_summary(&pool);
 
     Ok(ctx
@@ -728,9 +772,17 @@ async fn wait_cancelled(ctx: &Ctx) {
     }
 }
 
+struct GpuMeta {
+    job: Job,
+    endpoint: usize,
+    compressed: u64,
+    _permit: OwnedSemaphorePermit,
+}
+
 async fn download_worker(
     ctx: Arc<Ctx>,
     writer_txs: Arc<Vec<SyncSender<WriteItem>>>,
+    gpu_tx: Option<SyncSender<GpuInput<GpuMeta, PooledBuf>>>,
     concurrency: usize,
 ) {
     loop {
@@ -796,66 +848,46 @@ async fn download_worker(
 
         let ctx_cpu = ctx.clone();
         let txs = writer_txs.clone();
+        let gtx = gpu_tx.clone();
         ctx.cpu.spawn(move || {
-            unpack_and_dispatch(&ctx_cpu, job, data, endpoint, compressed, &txs);
+            unpack_and_dispatch(&ctx_cpu, job, data, endpoint, compressed, &txs, gtx.as_ref(), permit);
             drop(txs);
-            drop(permit);
+            drop(gtx);
         });
     }
 }
 
-fn unpack_and_dispatch(
+fn dispatch_out(
     ctx: &Ctx,
-    mut job: Job,
-    mut data: PooledBuf,
-    endpoint: usize,
+    job: Job,
     compressed: u64,
+    out: PooledBuf,
     writer_txs: &[SyncSender<WriteItem>],
 ) {
-    if ctx.is_cancelled() {
-        return;
-    }
-    let (_, cipher) = &ctx.depots[job.depot_index];
-    let mut out = ctx.out_pool.checkout(job.chunk.uncompressed_len as usize);
-    let res = process_chunk_with_cipher_into(
-        &mut data,
-        cipher,
-        job.chunk.uncompressed_len,
-        job.chunk.checksum,
-        out.as_vec_mut(),
-    );
-    drop(data);
-
-    match res {
-        Ok(timings) => {
-            ctx.decrypt_ns
-                .fetch_add(timings.decrypt_ns, Ordering::Relaxed);
-            ctx.decompress_ns
-                .fetch_add(timings.decompress_ns, Ordering::Relaxed);
-            ctx.checksum_ns
-                .fetch_add(timings.checksum_ns, Ordering::Relaxed);
-
-            let shared_out = Arc::new(out);
-            let targets_remaining = Arc::new(AtomicUsize::new(job.targets.len()));
-            for (slot, offset) in job.targets.iter() {
-                if ctx.is_cancelled() {
-                    break;
-                }
-                let shard = slot.id % writer_txs.len();
-                let item = WriteItem {
-                    depot_index: job.depot_index,
-                    compressed_bytes: compressed,
-                    slot: slot.clone(),
-                    offset: *offset,
-                    data: shared_out.clone(),
-                    targets_remaining: targets_remaining.clone(),
-                };
-                if writer_txs[shard].send(item).is_err() {
-                    break;
-                }
-            }
+    let shared_out = Arc::new(out);
+    let targets_remaining = Arc::new(AtomicUsize::new(job.targets.len()));
+    for (slot, offset) in job.targets.iter() {
+        if ctx.is_cancelled() {
+            break;
         }
-        Err(Error::Corrupt(msg)) => {
+        let shard = slot.id % writer_txs.len();
+        let item = WriteItem {
+            depot_index: job.depot_index,
+            compressed_bytes: compressed,
+            slot: slot.clone(),
+            offset: *offset,
+            data: shared_out.clone(),
+            targets_remaining: targets_remaining.clone(),
+        };
+        if writer_txs[shard].send(item).is_err() {
+            break;
+        }
+    }
+}
+
+fn handle_chunk_error(ctx: &Ctx, mut job: Job, endpoint: usize, err: Error) {
+    match err {
+        Error::Corrupt(msg) => {
             let chunk_hex = job.chunk.id.to_hex();
             tracing::warn!(
                 "chunk {chunk_hex} from endpoint #{endpoint} failed verification: {msg}"
@@ -872,8 +904,150 @@ fn unpack_and_dispatch(
                 ctx.fail(Error::Corrupt(msg));
             }
         }
-        Err(e) => ctx.fail(e),
+        e => ctx.fail(e),
     }
+}
+
+fn finish_gpu_chunk(
+    ctx: &Ctx,
+    meta: GpuMeta,
+    props: [u8; 5],
+    src: &[u8],
+    dst: &[u8],
+    status: i32,
+    writer_txs: &[SyncSender<WriteItem>],
+) {
+    let GpuMeta { job, endpoint, compressed, _permit } = meta;
+    if ctx.is_cancelled() {
+        return;
+    }
+    let expected = job.chunk.uncompressed_len as usize;
+    let mut out = ctx.out_pool.checkout(expected);
+
+    let gpu_ok = if status == 0 && dst.len() == expected {
+        let t0 = Instant::now();
+        let crc = adler_hash(dst);
+        ctx.checksum_ns
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if crc == job.chunk.checksum {
+            out.as_vec_mut().clear();
+            out.as_vec_mut().extend_from_slice(dst);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if gpu_ok {
+        dispatch_out(ctx, job, compressed, out, writer_txs);
+        return;
+    }
+
+    // Transparent CPU fallback if GPU failed or checksum mismatched.
+    GPU_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    let t0 = Instant::now();
+    let res = lzma_alone_decompress_into(&props, src, expected, out.as_vec_mut()).and_then(|()| {
+        if out.len() != expected {
+            return Err(Error::Corrupt(format!(
+                "chunk decompressed to {} bytes, expected {}",
+                out.len(),
+                expected
+            )));
+        }
+        let tc = Instant::now();
+        let crc = adler_hash(&out);
+        ctx.checksum_ns
+            .fetch_add(tc.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if crc != job.chunk.checksum {
+            return Err(Error::Corrupt(format!(
+                "chunk checksum mismatch ({crc:08x} != {:08x}); corrupt download or wrong depot key",
+                job.chunk.checksum
+            )));
+        }
+        Ok(())
+    });
+    ctx.decompress_ns
+        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+
+    match res {
+        Ok(()) => dispatch_out(ctx, job, compressed, out, writer_txs),
+        Err(e) => handle_chunk_error(ctx, job, endpoint, e),
+    }
+}
+
+fn unpack_and_dispatch(
+    ctx: &Ctx,
+    job: Job,
+    mut data: PooledBuf,
+    endpoint: usize,
+    compressed: u64,
+    writer_txs: &[SyncSender<WriteItem>],
+    gpu_tx: Option<&SyncSender<GpuInput<GpuMeta, PooledBuf>>>,
+    permit: OwnedSemaphorePermit,
+) {
+    if ctx.is_cancelled() {
+        return;
+    }
+    let (_, cipher) = &ctx.depots[job.depot_index];
+    let t0 = Instant::now();
+    let plain_len = match cipher.decrypt_in_place(&mut data) {
+        Ok(p) => p.len(),
+        Err(e) => {
+            drop(data);
+            handle_chunk_error(ctx, job, endpoint, e);
+            return;
+        }
+    };
+    ctx.decrypt_ns
+        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+
+    if let Some(gtx) = gpu_tx {
+        let plain = &data[16..16 + plain_len];
+        if plain.starts_with(b"VZa") {
+            let expected = job.chunk.uncompressed_len as usize;
+            if let Ok((props, comp_off, comp_len)) = parse_vzip_frame(plain, expected) {
+                if gpu_lzma::can_gpu_decode(&props, comp_len, expected) {
+                    let msg = GpuInput {
+                        meta: GpuMeta {
+                            job,
+                            endpoint,
+                            compressed,
+                            _permit: permit,
+                        },
+                        props,
+                        buf: data,
+                        src_start: 16 + comp_off,
+                        src_len: comp_len,
+                        dst_len: expected,
+                    };
+                    let _ = gtx.send(msg);
+                    return;
+                }
+            }
+        }
+    }
+
+    let mut out = ctx.out_pool.checkout(job.chunk.uncompressed_len as usize);
+    let plain = &data[16..16 + plain_len];
+    let res = decompress_plaintext_into(
+        plain,
+        job.chunk.uncompressed_len,
+        job.chunk.checksum,
+        out.as_vec_mut(),
+    );
+    drop(data);
+
+    match res {
+        Ok((decompress_ns, checksum_ns)) => {
+            ctx.decompress_ns.fetch_add(decompress_ns, Ordering::Relaxed);
+            ctx.checksum_ns.fetch_add(checksum_ns, Ordering::Relaxed);
+            dispatch_out(ctx, job, compressed, out, writer_txs);
+        }
+        Err(e) => handle_chunk_error(ctx, job, endpoint, e),
+    }
+    drop(permit);
 }
 
 fn run_writer_shard(ctx: &Ctx, rx: Receiver<WriteItem>) -> WriterStats {

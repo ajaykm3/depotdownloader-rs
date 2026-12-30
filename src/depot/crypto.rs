@@ -1,28 +1,36 @@
 //! Steam symmetric crypto: AES-256 where the IV is itself ECB-encrypted and prepended
 //! to the CBC/PKCS#7 ciphertext. Used for depot chunks and manifest filenames.
 
+use std::sync::Arc;
+
 use aes::Aes256Dec;
-use aes::cipher::{
-    Array, BlockCipherDecrypt, BlockModeDecrypt, InnerIvInit, KeyInit, block_padding::Pkcs7,
+use aes::cipher::{Array, BlockCipherDecrypt, KeyInit};
+use aws_lc_rs::cipher::{
+    AES_256, DecryptionContext, PaddedBlockDecryptingKey, UnboundCipherKey,
 };
+use aws_lc_rs::iv::FixedLength;
 
 use crate::error::{Error, Result};
 
 pub type DepotKey = [u8; 32];
 
 /// Pre-expanded AES-256 decryption key schedule for a depot.
+/// Uses `aws-lc-rs` (assembly 8-way AES-NI / VAES) for high-throughput CBC decryption.
 #[derive(Clone)]
 pub struct DepotCipher {
-    cipher: Aes256Dec,
+    iv_cipher: Aes256Dec,
+    cbc_key: Arc<PaddedBlockDecryptingKey>,
 }
 
 impl DepotCipher {
     /// Expand the AES-256 decryption key schedule once for reuse across chunks and filenames.
     pub fn new(key: &DepotKey) -> Self {
-        let key = Array::from(*key);
-        Self {
-            cipher: Aes256Dec::new(&key),
-        }
+        let iv_cipher = Aes256Dec::new(&Array::from(*key));
+        let unbound = UnboundCipherKey::new(&AES_256, key).expect("valid 32-byte AES-256 key");
+        let cbc_key = Arc::new(
+            PaddedBlockDecryptingKey::cbc_pkcs7(unbound).expect("valid AES-256-CBC key"),
+        );
+        Self { iv_cipher, cbc_key }
     }
 
     /// Decrypt `data` in place (IV block followed by CBC ciphertext) and return the
@@ -36,15 +44,16 @@ impl DepotCipher {
         }
 
         let mut iv = Array::from(<[u8; 16]>::try_from(&data[..16]).unwrap());
-        self.cipher.decrypt_block(&mut iv);
+        self.iv_cipher.decrypt_block(&mut iv);
+        let iv_bytes: [u8; 16] = iv.into();
 
         let (_, body) = data.split_at_mut(16);
-        let cbc = cbc::Decryptor::<Aes256Dec>::inner_iv_init(self.cipher.clone(), &iv);
-        let len = cbc
-            .decrypt_padded::<Pkcs7>(body)
-            .map_err(|_| Error::Corrupt("bad PKCS#7 padding (wrong depot key?)".into()))?
-            .len();
-        Ok(&mut body[..len])
+        let ctx = DecryptionContext::Iv128(FixedLength::from(iv_bytes));
+        let plain = self
+            .cbc_key
+            .decrypt(body, ctx)
+            .map_err(|_| Error::Corrupt("bad PKCS#7 padding (wrong depot key?)".into()))?;
+        Ok(plain)
     }
 }
 

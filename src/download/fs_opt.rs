@@ -586,6 +586,7 @@ mod imp {
 
         let mut allocated = false;
         if vol.supports_fallocate
+            && !matches!(vol.fs_kind, FsKind::Btrfs | FsKind::F2fs)
             && size >= 64 * 1024
             && let Ok(len) = libc::off_t::try_from(size)
         {

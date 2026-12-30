@@ -1,9 +1,16 @@
 # depotdownloader-rs
 
-A Rust port of [SteamRE/DepotDownloader](https://github.com/SteamRE/DepotDownloader).
-It downloads Steam depots from multiple CDN endpoints in parallel. It uses Steam's
-manifest and chunk formats and shares the `.DepotDownloader` installation cache
-with the original tool. The Rust binary does not require .NET or the Steam client.
+Fork of [JohnsonRan/depotdownloader-rs](https://github.com/JohnsonRan/depotdownloader-rs) (Rust port of [SteamRE/DepotDownloader](https://github.com/SteamRE/DepotDownloader)) with a few tweaks for fast connections and cloud GPU boxes.
+
+What's changed in this fork:
+- Optional CUDA GPU batch LZMA1 (`src/depot/gpu_lzma.rs`, standalone kernel at https://github.com/ajaykm3/cuda-lzma1). On Linux with `libcuda.so.1`, offloads Steam's `VZa` LZMA1 chunks to the GPU via `dlopen` + embedded `sm_75+` PTX (no CUDA toolkit needed), falling back to CPU `liblzma` automatically (`DD_NO_GPU=1` to disable).
+- Uses `aws-lc-rs` for AES-256-CBC chunk decryption.
+- Links system `libzstd` (`pkg-config`) instead of `zstd-sys`'s `-Oz` / no-BMI2 static build.
+- Skips `fallocate()` on Btrfs and F2FS so compressed mounts don't have to COW-split preallocated extents.
+- Lets `-os windows` downloads on Linux still write `appmanifest_<appid>.acf` for Proton games.
+- Higher default CDN concurrency (16 servers) and bigger write/buffer queues.
+
+On an AWS `g4dn.xlarge` (4 vCPUs, Tesla T4) downloading Deadlock (39.4 GB unpacked, 41,177 chunks), null-write download + decrypt + decompress + verify takes ~38.5s (all 16,579 LZMA1 chunks on GPU, 0 fallbacks), and full writes to compressed `btrfs` dropped from ~226s to ~82-86s.
 
 ## Install
 
